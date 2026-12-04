@@ -1,6 +1,7 @@
 using MelonLoader;
 using Boxroom_TV;
 using SteamShelf;
+using SteamShelf.ControlHints;
 using SteamShelf.Input;
 using SteamShelf.Placeables;
 using SteamShelf.PlayerTools;
@@ -16,8 +17,9 @@ using System.Reflection;
 using UnityEngine;
 using UnityEngine.InputSystem;
 using UnityEngine.UI;
+using ModsPanel;
 
-[assembly: MelonInfo(typeof(Boxroom_VRScreen.Core), "Boxroom-VRScreen", "0.3.37", "MidgetBrony")]
+[assembly: MelonInfo(typeof(Boxroom_VRScreen.Core), "Boxroom-VRScreen", "0.3.40", "MidgetBrony")]
 [assembly: MelonGame("NestedLoop", "BOXROOM")]
 [assembly: MelonAdditionalDependencies("Boxroom_TV")]
 
@@ -25,6 +27,10 @@ namespace Boxroom_VRScreen;
 
 public sealed class Core : MelonMod
 {
+    private const string OwnerId = "com.midgetbrony.boxroom-vrscreen";
+    private static MelonPreferences_Entry<bool> AutomaticVerticalUv;
+    private static MelonPreferences_Entry<bool> InvertVerticalUv;
+    private static MelonPreferences_Entry<bool> InvertHorizontalUv;
     private PlayerInteractionTool interaction;
     private bool primaryWasPressed, waiting, focused, nativeStarted, textureAttached;
     private int lastNativeError;
@@ -69,14 +75,21 @@ public sealed class Core : MelonMod
     public override void OnInitializeMelon()
     {
         Application.runInBackground = true;
+        MelonPreferences_Category preferences = MelonPreferences.CreateCategory("Boxroom-VRScreen");
+        AutomaticVerticalUv = preferences.CreateEntry("AutomaticVerticalUv", true,
+            "Correct Windows capture orientation relative to each display's native UV mapping");
+        InvertVerticalUv = preferences.CreateEntry("InvertVerticalUv", false,
+            "Invert the automatically selected vertical UV orientation");
+        InvertHorizontalUv = preferences.CreateEntry("InvertHorizontalUv", false,
+            "Invert captured textures horizontally");
+        RegisterSettings();
         dataRoot = Path.Combine(Directory.GetParent(Application.dataPath).FullName, "UserData", "Boxroom-VRScreen");
         Directory.CreateDirectory(dataRoot);
         try { File.Delete(Path.Combine(dataRoot, "launch.request")); } catch { }
         StartHost();
         try
         {
-            int nativeStatus = VRScreen_GetStatus();
-            LoggerInstance.Msg($"GPU capture plugin loaded (status {nativeStatus}). Hold a game box and interact with a television or monitor. F2 returns to BOXROOM.");
+            VRScreen_GetStatus();
         }
         catch (Exception exception)
         {
@@ -106,7 +119,6 @@ public sealed class Core : MelonMod
                 waiting = false;
                 focused = true;
                 LockBoxroomInput();
-                LoggerInstance.Msg("Game window handed to Windows Graphics Capture.");
             }
         }
         else if (hostState == Protocol.Playing && nativeStarted && !focused)
@@ -146,7 +158,7 @@ public sealed class Core : MelonMod
         if (game == null || IsHandledByLibretro(game)) return;
         if (!TryGetLookedAtDisplay(out PlacementTag tag, out GameImagePainter painter)) return;
         if (!BoxroomTvApi.TryClaimDisplay(painter, tag,
-                "com.midgetbrony.boxroom-vrscreen", "Boxroom-VRScreen", out displayLease))
+                OwnerId, "Boxroom-VRScreen", out displayLease))
         {
             LoggerInstance.Warning($"Cannot start '{game.Name}': the TV is unsupported or already in use.");
             return;
@@ -186,8 +198,8 @@ public sealed class Core : MelonMod
         waiting = true; focused = nativeStarted = textureAttached = false;
         lastNativeError = 0;
         SteamLibrarySystem.LaunchGame(game);
-        LoggerInstance.Msg($"Launching {game.Name} on VRScreen via {(string.IsNullOrWhiteSpace(expected) ? "automatic window discovery" : expected)}. Press F2 to return.");
     }
+
 
     private bool TryGetLookedAtDisplay(out PlacementTag tag, out GameImagePainter painter)
     {
@@ -266,7 +278,6 @@ public sealed class Core : MelonMod
             BeginPointer();
             LockBoxroomInput();
             focused = true;
-            LoggerInstance.Msg("Resuming TV focus and bringing the running game forward. Press F2 to return.");
         }
         catch (Exception exception)
         {
@@ -303,14 +314,52 @@ public sealed class Core : MelonMod
         externalTexture = Texture2D.CreateExternalTexture(width, height, TextureFormat.BGRA32, false, false, texture);
         externalTexture.wrapMode = TextureWrapMode.Clamp;
         externalTexture.filterMode = FilterMode.Bilinear;
-        if (displayLease?.SetTexture(externalTexture, true) != true)
+        if (!ApplyTextureOrientation())
         {
             LoggerInstance.Error("Boxroom-TV rejected the captured texture because the display lease is no longer active.");
             EndSession();
             return;
         }
         textureAttached = true;
-        LoggerInstance.Msg($"First captured GPU frame attached through Boxroom-TV ({width}x{height}).");
+    }
+
+    private bool ApplyTextureOrientation() => externalTexture != null &&
+        displayLease?.SetTextureOrientation(
+            externalTexture, UseNegativeHorizontalScale(), UseNegativeVerticalScale()) == true;
+
+    private bool UseNegativeHorizontalScale() =>
+        (displayLease?.UsesReplacementMaterial == true) ^ InvertHorizontalUv.Value;
+
+    private static bool UseNegativeVerticalScale() =>
+        AutomaticVerticalUv.Value ^ InvertVerticalUv.Value;
+
+    private void RegisterSettings()
+    {
+        ModsPanelApi.RegisterSection(OwnerId, "Boxroom-VRScreen", 121).Clear()
+            .AddLabel("uv-heading", "Captured image orientation")
+            .AddToggle("automatic-vertical", "Automatic vertical UV orientation",
+                () => AutomaticVerticalUv.Value,
+                value => SaveOrientationSetting(AutomaticVerticalUv, value))
+            .AddToggle("invert-vertical", "Invert vertical UV",
+                () => InvertVerticalUv.Value,
+                value => SaveOrientationSetting(InvertVerticalUv, value))
+            .AddToggle("invert-horizontal", "Invert horizontal UV",
+                () => InvertHorizontalUv.Value,
+                value => SaveOrientationSetting(InvertHorizontalUv, value))
+            .AddLabel("uv-help", "Automatic mode keeps vertical capture orientation consistent and compensates horizontally when screenshot artwork replaced the TV or monitor material. Use the inversion controls if a captured game is upside down or mirrored; changes apply immediately.");
+    }
+
+    private void SaveOrientationSetting(MelonPreferences_Entry<bool> setting, bool value)
+    {
+        setting.Value = value;
+        MelonPreferences.Save();
+        if (externalTexture != null && displayLease?.IsActive == true)
+        {
+            bool applied = ApplyTextureOrientation();
+            ModsUi.ShowToast(applied
+                ? "VRScreen image orientation updated."
+                : "VRScreen could not update image orientation.", 3f);
+        }
     }
 
     private void EnsureMap()
@@ -334,7 +383,6 @@ public sealed class Core : MelonMod
         }
         Input.ResetInputAxes();
         try { view?.Write(12, 0); } catch { }
-        LoggerInstance.Msg("Returned to BOXROOM; the game and last GPU frame remain on the screen.");
     }
 
     private void EndSession()
@@ -365,7 +413,6 @@ public sealed class Core : MelonMod
         camera = null;
         playerController = null;
         try { view?.Write(12, 0); } catch { }
-        LoggerInstance.Msg("Captured game window closed; released the Boxroom-TV display and ended the session.");
     }
 
     private void ReleaseDisplay()
@@ -396,7 +443,6 @@ public sealed class Core : MelonMod
                 Mathf.InverseLerp(camera.pixelRect.xMin, camera.pixelRect.xMax, screenPoint.x),
                 Mathf.InverseLerp(camera.pixelRect.yMin, camera.pixelRect.yMax, screenPoint.y)));
         }
-        LoggerInstance.Msg($"BOXROOM reticle pointer enabled ({reticles.Count} active reticle object(s)).");
     }
 
     private void UpdateVirtualPointer()
